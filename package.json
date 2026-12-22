@@ -1,0 +1,25 @@
+{
+  "name": "arenax",
+  "private": true,
+  "version": "1.0.0",
+  "description": "ArenaX - AI powered community sports ground and facility booking platform",
+  "workspaces": [
+    "server",
+    "web"
+  ],
+  "scripts": {
+    "setup": "npm install && npm run db:reset",
+    "db:reset": "npm --workspace server run db:reset",
+    "db:seed": "npm --workspace server run db:seed",
+    "db:compare": "node server/scripts/compare-schema.mjs",
+    "dev": "concurrently -n api,web -c cyan,magenta \"npm --workspace server run dev\" \"npm --workspace web run dev\"",
+    "dev:server": "npm --workspace server run dev",
+    "dev:web": "npm --workspace web run dev",
+    "build": "npm --workspace server run build && npm --workspace web run build",
+    "test": "npm run db:compare && npm --workspace server run test",
+    "typecheck": "npm --workspace server run typecheck && npm --workspace web run typecheck"
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.0"
+  }
+}

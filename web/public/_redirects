@@ -1,0 +1,5 @@
+# Cloudflare Pages: serve the single page app and proxy the API to Render.
+# Replace the API host before you deploy.
+/api/*      https://arenax-api.onrender.com/api/:splat   200
+/uploads/*  https://arenax-api.onrender.com/uploads/:splat 200
+/*          /index.html   200
