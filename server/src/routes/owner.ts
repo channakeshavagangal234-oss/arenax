@@ -5,6 +5,7 @@ import { audit, requireAuth, requireRole } from '../auth.js';
 import { asyncH, badRequest, conflict, forbidden, id, notFound, nowIso, todayIso } from '../http.js';
 import { notify } from '../notify.js';
 import { ownerBookings } from './bookings.js';
+import { findCityById } from '../services/locations.js';
 
 export const ownerRouter = Router();
 
@@ -170,14 +171,27 @@ ownerRouter.post(
         city: z.string().min(2).max(80),
         area: z.string().max(80).optional(),
         photoUrl: z.string().max(500).optional(),
+        countryId: z.string().max(30).optional(),
+        stateId: z.string().max(60).optional(),
+        districtId: z.string().max(90).optional(),
+        cityId: z.string().max(120).optional(),
+        latitude: z.number().min(-90).max(90).optional().nullable(),
+        longitude: z.number().min(-180).max(180).optional().nullable(),
         openTime: z.string().regex(/^\d{2}:\d{2}$/).default('06:00'),
         closeTime: z.string().regex(/^\d{2}:\d{2}$/).default('22:00'),
       })
       .parse(req.body);
+    let location = { countryId: body.countryId ?? null, stateId: body.stateId ?? null, districtId: body.districtId ?? null, cityId: body.cityId ?? null };
+    if (body.cityId) {
+      const found = await findCityById(body.cityId);
+      if (!found) throw badRequest('Pick a city from the location list.');
+      location = { countryId: 'co-in', stateId: found.state_id, districtId: found.district_id, cityId: found.city_id };
+    }
     const groundId = id('gnd');
     await run(
-      `INSERT INTO grounds (id, organisation_id, name, description, address, city, area, photo_url, open_time, close_time, status, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?)`,
+      `INSERT INTO grounds (id, organisation_id, name, description, address, city, area, photo_url, open_time, close_time, status, created_at,
+         country_id, state_id, district_id, city_id, latitude, longitude)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)`,
       [
         groundId,
         orgId(req),
@@ -190,6 +204,12 @@ ownerRouter.post(
         body.openTime,
         body.closeTime,
         nowIso(),
+        location.countryId,
+        location.stateId,
+        location.districtId,
+        location.cityId,
+        body.latitude ?? null,
+        body.longitude ?? null,
       ],
     );
     await audit(req.user, 'GROUND_CREATED', 'GROUND', groundId, { name: body.name }, req.ip);
@@ -209,15 +229,34 @@ ownerRouter.patch(
         city: z.string().max(80).optional(),
         area: z.string().max(80).nullable().optional(),
         photoUrl: z.string().max(500).nullable().optional(),
+        countryId: z.string().max(30).nullable().optional(),
+        stateId: z.string().max(60).nullable().optional(),
+        districtId: z.string().max(90).nullable().optional(),
+        cityId: z.string().max(120).nullable().optional(),
+        latitude: z.number().min(-90).max(90).nullable().optional(),
+        longitude: z.number().min(-180).max(180).nullable().optional(),
         openTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
         closeTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
         status: z.enum(['ACTIVE', 'MAINTENANCE', 'INACTIVE']).optional(),
       })
       .parse(req.body);
+    let cityId = body.cityId ?? null;
+    let stateId = body.stateId ?? null;
+    let districtId = body.districtId ?? null;
+    if (body.cityId) {
+      const found = await findCityById(body.cityId);
+      if (!found) throw badRequest('Pick a city from the location list.');
+      cityId = found.city_id;
+      districtId = found.district_id;
+      stateId = found.state_id;
+    }
     await run(
       `UPDATE grounds SET name = COALESCE(?, name), description = COALESCE(?, description), address = COALESCE(?, address),
         city = COALESCE(?, city), area = COALESCE(?, area), photo_url = COALESCE(?, photo_url),
-        open_time = COALESCE(?, open_time), close_time = COALESCE(?, close_time), status = COALESCE(?, status)
+        open_time = COALESCE(?, open_time), close_time = COALESCE(?, close_time), status = COALESCE(?, status),
+        country_id = COALESCE(?, country_id), state_id = COALESCE(?, state_id),
+        district_id = COALESCE(?, district_id), city_id = COALESCE(?, city_id),
+        latitude = COALESCE(?, latitude), longitude = COALESCE(?, longitude)
        WHERE id = ?`,
       [
         body.name ?? null,
@@ -229,6 +268,12 @@ ownerRouter.patch(
         body.openTime ?? null,
         body.closeTime ?? null,
         body.status ?? null,
+        body.countryId ?? null,
+        stateId,
+        districtId,
+        cityId,
+        body.latitude ?? null,
+        body.longitude ?? null,
         req.params.id,
       ],
     );

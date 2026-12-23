@@ -38,7 +38,36 @@ export const config = {
   directUrl: str(process.env.DIRECT_URL, ''),
   databaseSsl: bool(process.env.DATABASE_SSL, str(process.env.DATABASE_URL, '').includes('supabase')),
   webOrigin: str(process.env.WEB_ORIGIN, 'http://127.0.0.1:5173'),
-  exposeOtp: bool(process.env.DEV_EXPOSE_OTP, true) && str(process.env.NODE_ENV, 'development') !== 'production',
+  // OTP rules. Codes are hashed, expire after a short time and have a resend cooldown.
+  otpExpiryMinutes: num(process.env.OTP_EXPIRY_MINUTES, 5),
+  otpResendSeconds: num(process.env.OTP_RESEND_SECONDS, 30),
+  otpMaxAttempts: num(process.env.OTP_MAX_ATTEMPTS, 5),
+  // OTP delivery providers. Without a provider, development logs the code on the server only.
+  // Production refuses to send instead of showing a code anywhere.
+  resend: {
+    apiKey: str(process.env.RESEND_API_KEY, ''),
+    from: str(process.env.EMAIL_FROM, ''),
+  },
+  sendgrid: {
+    apiKey: str(process.env.SENDGRID_API_KEY, ''),
+    from: str(process.env.EMAIL_FROM, ''),
+  },
+  msg91: {
+    authKey: str(process.env.MSG91_AUTH_KEY, ''),
+    templateId: str(process.env.MSG91_TEMPLATE_ID, ''),
+  },
+  twilio: {
+    accountSid: str(process.env.TWILIO_ACCOUNT_SID, ''),
+    authToken: str(process.env.TWILIO_AUTH_TOKEN, ''),
+    from: str(process.env.TWILIO_FROM, ''),
+    whatsappFrom: str(process.env.TWILIO_WHATSAPP_FROM, ''),
+  },
+  metaWhatsapp: {
+    token: str(process.env.META_WHATSAPP_TOKEN, ''),
+    phoneNumberId: str(process.env.META_WHATSAPP_PHONE_NUMBER_ID, ''),
+    templateName: str(process.env.META_WHATSAPP_TEMPLATE_NAME, 'arenax_otp'),
+  },
+  googleMapsApiKey: str(process.env.GOOGLE_MAPS_API_KEY, ''),
   gemini: {
     key: process.env.GEMINI_API_KEY ?? '',
     model: process.env.GEMINI_MODEL ?? 'gemini-2.0-flash',

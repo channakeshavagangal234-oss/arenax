@@ -24,10 +24,19 @@ interface Booking {
 
 const TABS = [
   { id: 'ALL', label: 'All' },
-  { id: 'PENDING', label: 'Pending' },
-  { id: 'CONFIRMED', label: 'Confirmed' },
+  { id: 'UPCOMING', label: 'Upcoming' },
+  { id: 'COMPLETED', label: 'Completed' },
   { id: 'CANCELLED', label: 'Cancelled' },
 ] as const;
+
+function bookingTab(booking: Booking): Exclude<(typeof TABS)[number]['id'], 'ALL'> {
+  if (['CANCELLED', 'REJECTED'].includes(booking.status)) return 'CANCELLED';
+  if (booking.status === 'COMPLETED') return 'COMPLETED';
+  if (['PENDING', 'CONFIRMED'].includes(booking.status) && booking.slot_date < new Date().toISOString().slice(0, 10)) {
+    return 'COMPLETED';
+  }
+  return 'UPCOMING';
+}
 
 export function PlayerBookings() {
   const queryClient = useQueryClient();
@@ -49,13 +58,15 @@ export function PlayerBookings() {
     onError: (caught) => setError(caught instanceof Error ? caught.message : 'Could not cancel.'),
   });
 
-  const list = (bookings.data?.bookings ?? []).filter((booking) => tab === 'ALL' || booking.status === tab);
+  const list = (bookings.data?.bookings ?? []).filter(
+    (booking) => tab === 'ALL' || bookingTab(booking) === tab,
+  );
 
   return (
     <div className="space-y-6">
       <PageHeader
-        title="Slot booking history"
-        subtitle="Every request you sent to an owner, with the price and the payment state."
+        title="My bookings"
+        subtitle="Upcoming, completed and cancelled bookings, with price and payment state."
         actions={
           <Link to="/player/grounds" className="btn-primary">
             Book another slot

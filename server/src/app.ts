@@ -19,8 +19,11 @@ import { notificationsRouter } from './routes/notifications.js';
 import { supportRouter } from './routes/support.js';
 import { aiRouter } from './routes/ai.js';
 import { matchesRouter } from './routes/matches.js';
+import { locationsRouter } from './routes/locations.js';
 import { migrate } from './db.js';
 import { ingestKnowledge } from './rag/knowledge.js';
+import { syncLocations } from './services/locations.js';
+import { deliveryStatus } from './services/otpDelivery.js';
 
 export function createApp() {
   const app = express();
@@ -37,6 +40,16 @@ export function createApp() {
     res.json({ ok: true, service: 'arenax-api', time: new Date().toISOString(), env: config.env });
   });
 
+  // Public browser settings. The Maps key must be restricted to your web domains in Google Cloud.
+  app.get('/api/config', (_req, res) => {
+    res.json({
+      mapsApiKey: config.googleMapsApiKey,
+      mapsEnabled: Boolean(config.googleMapsApiKey),
+      otpDelivery: deliveryStatus(),
+    });
+  });
+
+  app.use('/api/locations', locationsRouter);
   app.use('/api/auth', authRouter);
   app.use('/api/players', playersRouter);
   app.use('/api', facilitiesRouter);
@@ -60,6 +73,7 @@ export function createApp() {
 export async function prepareDatabase(verbose = true): Promise<void> {
   const ran = await migrate();
   if (verbose && ran.length) console.log(`[arenax] migrations applied: ${ran.join(', ')}`);
+  await syncLocations();
   const knowledge = await ingestKnowledge(verbose);
   if (verbose && !knowledge.documents) console.warn('[arenax] no knowledge documents found in server/knowledge');
 }

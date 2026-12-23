@@ -13,11 +13,24 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const sqlitePath = path.join(root, 'db/migrations/001_init.sql');
-const pgPath = path.join(root, 'db/postgres/001_schema.sql');
+const sqliteDir = path.join(root, 'db/migrations');
+const pgDir = path.join(root, 'db/postgres');
+// Every migration file runs in name order, so compare the whole set on both sides.
+const sqliteFiles = fs
+  .readdirSync(sqliteDir)
+  .filter((file) => file.endsWith('.sql'))
+  .sort()
+  .map((file) => path.join(sqliteDir, file));
+const pgFiles = fs
+  .readdirSync(pgDir)
+  .filter((file) => file.endsWith('.sql'))
+  .sort()
+  .map((file) => path.join(pgDir, file));
+const sqlitePath = sqliteDir;
+const pgPath = pgDir;
 
-const sqliteText = fs.readFileSync(sqlitePath, 'utf8');
-const pgText = fs.readFileSync(pgPath, 'utf8');
+const sqliteText = sqliteFiles.map((file) => fs.readFileSync(file, 'utf8')).join('\n');
+const pgText = pgFiles.map((file) => fs.readFileSync(file, 'utf8')).join('\n');
 
 const problems = [];
 const fail = (message) => problems.push(message);
@@ -94,6 +107,25 @@ for (const [table, body] of readTables(pgBody)) {
     });
   }
   pg.set(table, { def: body, columns, indexes: pgIndexes.get(table) ?? [] });
+}
+
+// Columns added later with ALTER TABLE ADD COLUMN are not inside the CREATE TABLE block.
+for (const match of pgBody.matchAll(/alter table (\w+) add column (\w+) ([^;]+);/gi)) {
+  const table = pg.get(match[1]);
+  if (!table) {
+    fail(`${match[1]}: alter table target is not a known table`);
+    continue;
+  }
+  const rest = match[3].trim();
+  const type = rest.match(/^((?:double precision|[a-z0-9_]+(?:\([^)]*\))?))/i);
+  const dflt = rest.match(/default\s+(.+?)(?=\s+(?:not null|constraint|check|references|unique)|,?\s*$)/i);
+  table.columns.set(match[2], {
+    type: type ? type[1].toLowerCase() : '',
+    notNull: /not null/i.test(rest),
+    dflt: dflt ? dflt[1].trim().replace(/,$/, '') : null,
+  });
+  // SQLite folds added columns into the CREATE TABLE text, so keep ALTER text for the value scan.
+  table.def += `\n${match[0]}`;
 }
 
 // ------------------------------------------------------------------- helpers

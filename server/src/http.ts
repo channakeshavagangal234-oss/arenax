@@ -73,6 +73,17 @@ export function hashOtp(code: string): string {
   return crypto.createHash('sha256').update(code).digest('hex');
 }
 
+/** Masks an email or mobile number so a response never shows the full destination. */
+export function maskDestination(channel: 'EMAIL' | 'MOBILE', destination: string): string {
+  if (channel === 'EMAIL') {
+    const [name, domain] = destination.split('@');
+    if (!domain) return '***';
+    return `${name.slice(0, 1)}***@${domain}`;
+  }
+  const digits = destination.replace(/\s/g, '');
+  return `${digits.slice(0, 3)}******${digits.slice(-2)}`;
+}
+
 export function makeOtp(): string {
   return String(crypto.randomInt(100000, 999999));
 }

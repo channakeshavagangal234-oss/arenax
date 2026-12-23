@@ -5,6 +5,7 @@ import { audit, requireAuth, requireRole } from '../auth.js';
 import { asyncH, badRequest, conflict, forbidden, id, isoPlusMinutes, notFound, nowIso, todayIso } from '../http.js';
 import { notify, notifyMany } from '../notify.js';
 import { createMatchFromChallenge, type ChallengeRow } from '../services/matches.js';
+import { CHALLENGE_TYPES, formatsFor } from '../services/challengeOptions.js';
 
 export const challengesRouter = Router();
 
@@ -54,13 +55,21 @@ async function challengeView(challenge: Record<string, unknown>, viewerId: strin
         [challenge.court_id],
       )
     : null;
+  const ground = challenge.ground_id
+    ? await one<Record<string, unknown>>('SELECT id, name, address, city, area FROM grounds WHERE id = ?', [
+        challenge.ground_id,
+      ])
+    : null;
   const match = await one<Record<string, unknown>>('SELECT id, status, scheduled_at FROM matches WHERE challenge_id = ?', [
     challenge.id,
   ]);
+  const isOpen = challenge.type === 'INDIVIDUAL' && !challenge.opponent_id && !challenge.opponent_team_id;
   const canAccept =
     challenge.status === 'PENDING' &&
     (challenge.type === 'INDIVIDUAL'
-      ? challenge.opponent_id === viewerId
+      ? isOpen
+        ? challenge.challenger_id !== viewerId
+        : challenge.opponent_id === viewerId
       : await isCaptainOf(challenge.opponent_team_id as string, viewerId));
   return {
     id: challenge.id,
@@ -69,6 +78,21 @@ async function challengeView(challenge: Record<string, unknown>, viewerId: strin
     sportId: challenge.sport_id,
     sportName: sport?.name ?? null,
     category: sport?.category ?? null,
+    title:
+      (challenge.title as string | null) ??
+      `${sport?.name ?? 'Sport'} ${challenge.type === 'TEAM' ? 'team' : 'player'} challenge`,
+    description: (challenge.description as string | null) ?? (challenge.message as string | null) ?? null,
+    challengeType: (challenge.challenge_type as string | null) ?? 'FRIENDLY',
+    format: (challenge.format as string | null) ?? null,
+    playersNeeded: challenge.players_needed ?? null,
+    rules: (challenge.rules as string | null) ?? null,
+    entryFee: Number(challenge.entry_fee ?? 0),
+    prize: (challenge.prize as string | null) ?? null,
+    city: (challenge.city as string | null) ?? (ground?.city as string | null) ?? null,
+    ground: ground
+      ? { id: ground.id, name: ground.name, address: ground.address, city: ground.city, area: ground.area }
+      : null,
+    isOpen,
     proposedDate: challenge.proposed_date,
     proposedTime: challenge.proposed_time,
     message: challenge.message,
@@ -93,6 +117,7 @@ async function challengeView(challenge: Record<string, unknown>, viewerId: strin
     permissions: {
       canAccept,
       canDecline: canAccept,
+      canJoin: isOpen && canAccept,
       canCancel: challenge.status === 'PENDING' && challenge.challenger_id === viewerId,
       canDispute: Boolean(match) && ['VERIFIED', 'COMPLETED'].includes(String(match?.status)) &&
         (challenge.challenger_id === viewerId ||
@@ -111,11 +136,22 @@ challengesRouter.post(
     const body = z
       .object({
         type: z.enum(['INDIVIDUAL', 'TEAM']),
-        sportId: z.string().min(1),
+        sportId: z.string().min(1, 'Select a sport for the challenge.'),
+        title: z.string().max(120).optional(),
+        description: z.string().max(600).optional(),
+        challengeType: z.enum(CHALLENGE_TYPES).default('FRIENDLY'),
+        format: z.string().max(60).optional(),
         date: dateRule,
         time: timeRule,
         courtId: z.string().min(3).optional().nullable(),
-        message: z.string().max(300).optional(),
+        groundId: z.string().min(3).optional().nullable(),
+        city: z.string().max(80).optional().nullable(),
+        playersNeeded: z.number().int().min(1).max(100).optional().nullable(),
+        rules: z.string().max(1000).optional().nullable(),
+        entryFee: z.number().min(0).max(1000000).optional().nullable(),
+        prize: z.string().max(200).optional().nullable(),
+        open: z.boolean().optional(),
+        message: z.string().max(600).optional(),
         opponentPlayerId: z.string().optional(),
         opponentTeamId: z.string().optional(),
         challengerTeamId: z.string().optional(),
@@ -125,21 +161,37 @@ challengesRouter.post(
     if (!await one('SELECT 1 FROM sports WHERE id = ?', [body.sportId])) throw notFound('Sport not found.');
     if (body.date < todayIso()) throw badRequest('Pick today or a later date.');
     if (body.courtId && !await one('SELECT 1 FROM courts WHERE id = ?', [body.courtId])) throw notFound('Court not found.');
+    if (body.format && !formatsFor(body.sportId).includes(body.format)) {
+      throw badRequest('Pick a challenge format that fits the selected sport.');
+    }
+    let groundCity: string | null = null;
+    if (body.groundId) {
+      const ground = await one<{ id: string; city: string | null }>('SELECT id, city FROM grounds WHERE id = ?', [
+        body.groundId,
+      ]);
+      if (!ground) throw notFound('Ground not found.');
+      groundCity = ground.city;
+    }
 
     const userId = req.user!.id;
     let opponentId: string | null = null;
     let opponentTeamId: string | null = null;
     let challengerTeamId: string | null = null;
+    const isOpen = body.type === 'INDIVIDUAL' && Boolean(body.open);
 
     if (body.type === 'INDIVIDUAL') {
-      if (!body.opponentPlayerId) throw badRequest('Pick the player you want to challenge.');
-      if (body.opponentPlayerId === userId) throw badRequest('You cannot challenge yourself.');
-      const opponent = await one<{ id: string; role: string; full_name: string }>(
-        'SELECT id, role, full_name FROM users WHERE id = ?',
-        [body.opponentPlayerId],
-      );
-      if (!opponent || opponent.role !== 'PLAYER') throw notFound('Player not found.');
-      opponentId = opponent.id;
+      if (isOpen) {
+        opponentId = null;
+      } else {
+        if (!body.opponentPlayerId) throw badRequest('Pick the player you want to challenge, or make it an open challenge.');
+        if (body.opponentPlayerId === userId) throw badRequest('You cannot challenge yourself.');
+        const opponent = await one<{ id: string; role: string; full_name: string }>(
+          'SELECT id, role, full_name FROM users WHERE id = ?',
+          [body.opponentPlayerId],
+        );
+        if (!opponent || opponent.role !== 'PLAYER') throw notFound('Player not found.');
+        opponentId = opponent.id;
+      }
     } else {
       if (!body.challengerTeamId || !body.opponentTeamId) throw badRequest('Pick both teams.');
       if (!await isCaptainOf(body.challengerTeamId, userId)) throw forbidden('Only the team captain can send a team challenge.');
@@ -159,23 +211,34 @@ challengesRouter.post(
       challengerTeamId = body.challengerTeamId;
       opponentTeamId = body.opponentTeamId;
     }
+    const profile = await one<{ city: string | null }>('SELECT city FROM player_profiles WHERE user_id = ?', [userId]);
+    const city = groundCity ?? (body.city || null) ?? profile?.city ?? null;
+    const title = body.title?.trim() || `${(await one<{ name: string }>('SELECT name FROM sports WHERE id = ?', [body.sportId]))?.name ?? 'Sport'} ${body.challengeType.toLowerCase()} challenge`;
+    const description = body.description ?? body.message ?? null;
 
-    const duplicate = await one<{ id: string }>(
-      `SELECT id FROM challenges WHERE status = 'PENDING' AND sport_id = ?
-        AND ((type = 'INDIVIDUAL' AND challenger_id = ? AND opponent_id = ?)
-          OR (type = 'TEAM' AND challenger_team_id = ? AND opponent_team_id = ?))`,
-      [body.sportId, userId, opponentId, challengerTeamId, opponentTeamId],
-    );
-    if (duplicate) throw conflict('You already sent this challenge. Wait for a reply.');
+    if (!isOpen) {
+      const duplicate = await one<{ id: string }>(
+        `SELECT id FROM challenges WHERE status = 'PENDING' AND sport_id = ?
+          AND ((type = 'INDIVIDUAL' AND challenger_id = ? AND opponent_id = ?)
+            OR (type = 'TEAM' AND challenger_team_id = ? AND opponent_team_id = ?))`,
+        [body.sportId, userId, opponentId, challengerTeamId, opponentTeamId],
+      );
+      if (duplicate) throw conflict('You already sent this challenge. Wait for a reply.');
+    }
 
     const challengeId = id('chl');
     await run(
-      `INSERT INTO challenges (id, type, sport_id, challenger_id, opponent_id, challenger_team_id, opponent_team_id,
-        proposed_date, proposed_time, court_id, message, status, expires_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
+      `INSERT INTO challenges (id, type, title, description, challenge_type, format, sport_id, challenger_id, opponent_id,
+        challenger_team_id, opponent_team_id, proposed_date, proposed_time, court_id, ground_id, city, players_needed,
+        rules, entry_fee, prize, message, status, expires_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?)`,
       [
         challengeId,
         body.type,
+        title,
+        description,
+        body.challengeType,
+        body.format ?? null,
         body.sportId,
         userId,
         opponentId,
@@ -184,7 +247,13 @@ challengesRouter.post(
         body.date,
         body.time,
         body.courtId ?? null,
-        body.message ?? null,
+        body.groundId ?? null,
+        city,
+        body.playersNeeded ?? null,
+        body.rules ?? null,
+        body.entryFee ?? 0,
+        body.prize ?? null,
+        description,
         isoPlusMinutes(7 * 24 * 60),
         nowIso(),
       ],
@@ -261,6 +330,62 @@ challengesRouter.get(
   }),
 );
 
+challengesRouter.get('/options', (_req, res) => {
+  const formats: Record<string, string[]> = {};
+  for (const sportId of [
+    'cricket', 'badminton', 'chess', 'football', 'basketball', 'volleyball', 'tennis', 'table-tennis',
+    'carrom', 'squash', 'snooker', 'kabaddi', 'kho-kho', 'athletics', 'yoga', 'swimming', 'boxing', 'archery',
+  ]) {
+    formats[sportId] = formatsFor(sportId);
+  }
+  res.json({ types: CHALLENGE_TYPES, formatsBySport: formats });
+});
+
+/** Open challenges that other players can join. Filters: sport, city, date, type. */
+challengesRouter.get(
+  '/discover',
+  requireAuth,
+  asyncH(async (req, res) => {
+    const userId = req.user!.id;
+    const sport = String(req.query.sport ?? '').trim();
+    const city = String(req.query.city ?? '').trim();
+    const date = String(req.query.date ?? '').trim();
+    const challengeType = String(req.query.type ?? '').trim().toUpperCase();
+
+    const params: unknown[] = [userId, nowIso()];
+    let sql = `SELECT ch.* FROM challenges ch
+               WHERE ch.status = 'PENDING' AND ch.type = 'INDIVIDUAL' AND ch.opponent_id IS NULL
+                 AND ch.challenger_id <> ? AND ch.expires_at >= ?`;
+    if (sport) {
+      sql += ' AND ch.sport_id = ?';
+      params.push(sport);
+    }
+    if (city) {
+      sql += ' AND lower(ch.city) = lower(?)';
+      params.push(city);
+    }
+    if (date) {
+      sql += ' AND ch.proposed_date = ?';
+      params.push(date);
+    }
+    if (challengeType) {
+      sql += ' AND ch.challenge_type = ?';
+      params.push(challengeType);
+    }
+    sql += ' ORDER BY ch.proposed_date ASC, ch.created_at DESC LIMIT 100';
+    const rows = await all<Record<string, unknown>>(sql, params);
+    const cities = (
+      await all<{ city: string }>(
+        `SELECT DISTINCT city FROM challenges WHERE city IS NOT NULL AND status = 'PENDING' AND opponent_id IS NULL ORDER BY city`,
+      )
+    ).map((row) => row.city);
+    res.json({
+      challenges: await Promise.all(rows.map(async (row) => challengeView(row, userId))),
+      cities,
+    });
+  }),
+);
+
 challengesRouter.get(
   '/:id',
   requireAuth,
@@ -287,9 +412,12 @@ challengesRouter.post(
   asyncH(async (req, res) => {
     const challenge = await loadChallenge(req.params.id);
     const userId = req.user!.id;
+    const openChallenge = challenge.type === 'INDIVIDUAL' && !challenge.opponent_id;
     const allowed =
       challenge.type === 'INDIVIDUAL'
-        ? challenge.opponent_id === userId
+        ? openChallenge
+          ? challenge.challenger_id !== userId
+          : challenge.opponent_id === userId
         : await isCaptainOf(challenge.opponent_team_id, userId);
     if (!allowed) throw forbidden('Only the challenged player or team captain can accept.');
     if (challenge.status !== 'PENDING') throw conflict('This challenge is no longer pending.');
@@ -300,6 +428,21 @@ challengesRouter.post(
 
     const result = await transaction(async () => {
       const fresh = await loadChallenge(challenge.id);
+      if (fresh.type === 'INDIVIDUAL' && !fresh.opponent_id) {
+        await run('UPDATE challenges SET opponent_id = ? WHERE id = ? AND opponent_id IS NULL', [userId, fresh.id]);
+        const already = await one('SELECT 1 FROM challenge_participants WHERE challenge_id = ? AND user_id = ?', [
+          fresh.id,
+          userId,
+        ]);
+        if (!already) {
+          await run(`INSERT INTO challenge_participants (id, challenge_id, user_id, side) VALUES (?, ?, ?, 'OPPONENT')`, [
+            id('cpt'),
+            fresh.id,
+            userId,
+          ]);
+        }
+        fresh.opponent_id = userId;
+      }
       return createMatchFromChallenge(fresh);
     });
 

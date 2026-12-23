@@ -1,5 +1,5 @@
 /**
- * ArenaX acceptance tests (24 checks).
+ * ArenaX acceptance tests (30 checks).
  *
  * Runs the real Express app with supertest against a freshly seeded throw-away database.
  * Run with: npm --workspace server run test
@@ -52,6 +52,13 @@ async function main() {
   execSync('npx tsx scripts/seed.ts', { cwd: process.cwd(), env: { ...process.env, DATABASE_FILE: TEST_DB }, stdio: 'pipe' });
 
   const { createApp } = await import('../src/app.js');
+  const { setDevOtpSink } = await import('../src/services/otpDelivery.js');
+  const otpInbox: Array<{ channel: string; destination: string; code: string; purpose: string }> = [];
+  // Development-only test hook: captures the code the server would write to its own log.
+  // Nothing is returned by the API.
+  setDevOtpSink((message) => {
+    otpInbox.push({ channel: message.channel, destination: message.destination, code: message.code, purpose: message.purpose });
+  });
   const app: Express = createApp();
   const db = new DatabaseSync(path.join(process.cwd(), TEST_DB));
 
@@ -93,20 +100,25 @@ async function main() {
   });
 
   await check('2. new player registers with OTP and gets a player ID', async () => {
+    const email = `test.player.${Date.now()}@arenax.test`;
     const start = await request(app).post('/api/auth/register/start').send({
       fullName: 'Test Player',
       dateOfBirth: '2005-05-05',
       password: 'Testpass1',
       channel: 'EMAIL',
-      email: `test.player.${Date.now()}@arenax.test`,
+      email,
     });
     assert.equal(start.status, 201, JSON.stringify(start.body));
-    assert.match(String(start.body.devOtp), /^\d{6}$/);
+    assert.equal(start.body.devOtp, undefined, 'the OTP must never be returned by the API');
+    assert.equal(start.body.code, undefined, 'the OTP must never be returned by the API');
+    assert.match(String(start.body.message), /OTP has been sent to your registered email address/);
+    const sent = [...otpInbox].reverse().find((entry) => entry.purpose === 'REGISTER' && entry.destination === email);
+    assert.ok(sent, 'no registration OTP was produced for the email');
 
     const wrong = await request(app).post('/api/auth/register/verify').send({ registrationId: start.body.registrationId, code: '000000' });
     assert.equal(wrong.status, 400);
 
-    const verified = await request(app).post('/api/auth/register/verify').send({ registrationId: start.body.registrationId, code: start.body.devOtp });
+    const verified = await request(app).post('/api/auth/register/verify').send({ registrationId: start.body.registrationId, code: sent!.code });
     assert.equal(verified.status, 201, JSON.stringify(verified.body));
     assert.match(verified.body.user.playerId, /^AXP-/);
   });
@@ -409,6 +421,213 @@ async function main() {
     assert.equal((await login('rohan@arenax.test', 'Player@123')).status, 403);
     assert.equal((await request(app).post(`/api/admin/users/${row.id}/activate`).set('Authorization', `Bearer ${adminToken}`)).status, 200);
     assert.equal((await login('rohan@arenax.test', 'Player@123')).status, 200);
+  });
+
+  await check('25. OTP login by mobile number hides the code and rejects reuse', async () => {
+    const mobile = '+919000000013';
+    const asked = await request(app).post('/api/auth/otp/login/request').send({ identifier: mobile });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    assert.equal(asked.body.devOtp, undefined, 'OTP must not be in the response');
+    assert.equal(asked.body.code, undefined, 'OTP must not be in the response');
+    assert.match(String(asked.body.message), /OTP has been sent to your registered mobile number/);
+    const sent = [...otpInbox].reverse().find((entry) => entry.purpose === 'LOGIN' && entry.destination === mobile);
+    assert.ok(sent, 'no login OTP was produced for the mobile number');
+    assert.match(sent!.code, /^\d{6}$/);
+
+    const wrong = await request(app).post('/api/auth/otp/login/verify').send({ identifier: mobile, code: '000000' });
+    assert.equal(wrong.status, 400);
+
+    const ok = await request(app).post('/api/auth/otp/login/verify').send({ identifier: mobile, code: sent!.code });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.ok(ok.body.token);
+    assert.equal(ok.body.user.email, 'meera@arenax.test');
+
+    const reused = await request(app).post('/api/auth/otp/login/verify').send({ identifier: mobile, code: sent!.code });
+    assert.equal(reused.status, 400);
+  });
+
+  await check('26. OTP login by email rejects an expired code and resend sends a new one', async () => {
+    const email = 'rohan@arenax.test';
+    const asked = await request(app).post('/api/auth/otp/login/request').send({ identifier: email });
+    assert.equal(asked.status, 200, JSON.stringify(asked.body));
+    assert.match(String(asked.body.message), /OTP has been sent to your registered email address/);
+    const first = [...otpInbox].reverse().find((entry) => entry.purpose === 'LOGIN' && entry.destination === email);
+    assert.ok(first, 'no login OTP was produced for the email');
+
+    // Expire the code, then try it: it must be rejected.
+    db.prepare(`UPDATE otp_codes SET expires_at = ? WHERE purpose = 'LOGIN' AND destination = ? AND consumed_at IS NULL`).run(
+      new Date(Date.now() - 60_000).toISOString(),
+      email,
+    );
+    const expired = await request(app).post('/api/auth/otp/login/verify').send({ identifier: email, code: first!.code });
+    assert.equal(expired.status, 400);
+    assert.match(String(expired.body.error.message), /expired/i);
+
+    // Move the last send time back so the 30 second cooldown is over, then resend.
+    db.prepare(`UPDATE otp_codes SET created_at = ? WHERE purpose = 'LOGIN' AND destination = ?`).run(
+      new Date(Date.now() - 5 * 60_000).toISOString(),
+      email,
+    );
+    const resent = await request(app).post('/api/auth/otp/login/resend').send({ identifier: email });
+    assert.equal(resent.status, 200, JSON.stringify(resent.body));
+    assert.equal(resent.body.devOtp, undefined);
+    const second = [...otpInbox].reverse().find((entry) => entry.purpose === 'LOGIN' && entry.destination === email);
+    assert.ok(second && second.code !== first!.code, 'resend did not create a new code');
+    const ok = await request(app).post('/api/auth/otp/login/verify').send({ identifier: email, code: second!.code });
+    assert.equal(ok.status, 200, JSON.stringify(ok.body));
+  });
+
+  await check('27. player sports preferences save, reload and update', async () => {
+    const save = await request(app)
+      .put('/api/players/me/sports')
+      .set('Authorization', `Bearer ${playerToken}`)
+      .send({
+        sports: [
+          { sportId: 'football', skillLevel: 'ADVANCED', playingPosition: 'Striker', experienceYears: 6, preferredFormat: '7 vs 7', interestType: 'COMPETITIVE' },
+          { sportId: 'badminton', skillLevel: 'INTERMEDIATE', playingPosition: 'Singles', experienceYears: 2, preferredFormat: "Men's Singles", interestType: 'CASUAL' },
+        ],
+      });
+    assert.equal(save.status, 200, JSON.stringify(save.body));
+    const football = save.body.sports.find((row: { id: string }) => row.id === 'football');
+    assert.ok(football, 'football preference missing');
+    assert.equal(football.playingPosition, 'Striker');
+    assert.equal(football.experienceYears, 6);
+    assert.equal(football.preferredFormat, '7 vs 7');
+    assert.equal(football.interestType, 'COMPETITIVE');
+
+    const profile = await request(app).get('/api/players/me').set('Authorization', `Bearer ${playerToken}`);
+    const saved = profile.body.profile.sports.find((row: { id: string }) => row.id === 'badminton');
+    assert.ok(saved, 'badminton preference not loaded with the profile');
+    assert.equal(saved.skill_level, 'INTERMEDIATE');
+
+    const update = await request(app)
+      .put('/api/players/me/sports')
+      .set('Authorization', `Bearer ${playerToken}`)
+      .send({ sports: [{ sportId: 'football', skillLevel: 'ADVANCED' }] });
+    assert.equal(update.status, 200);
+    assert.equal(update.body.sports.length, 1, 'removing a sport did not persist');
+    assert.equal(update.body.sports[0].id, 'football');
+  });
+
+  await check('28. location hierarchy is linked and nearby grounds sort by distance', async () => {
+    const states = await request(app).get('/api/locations/states?countryId=co-in');
+    assert.equal(states.status, 200);
+    const karnataka = states.body.states.find((row: { name: string }) => row.name === 'Karnataka');
+    assert.ok(karnataka, 'Karnataka missing from states');
+    const districts = await request(app).get(`/api/locations/districts?stateId=${karnataka.id}`);
+    const ballari = districts.body.districts.find((row: { name: string }) => row.name === 'Ballari');
+    assert.ok(ballari, 'Ballari district missing under Karnataka');
+    const cities = await request(app).get(`/api/locations/cities?districtId=${ballari.id}`);
+    assert.ok(cities.body.cities.some((row: { name: string }) => row.name === 'Ballari'), 'Ballari city missing under Ballari district');
+
+    const maharashtra = states.body.states.find((row: { name: string }) => row.name === 'Maharashtra');
+    const byState = await request(app).get(`/api/facilities?stateId=${maharashtra.id}`);
+    assert.equal(byState.status, 200);
+    assert.ok(byState.body.grounds.length > 0, 'no ground returned for Maharashtra');
+    assert.ok(byState.body.grounds.every((ground: { stateId: string }) => ground.stateId === maharashtra.id));
+
+    const nearby = await request(app).get('/api/facilities?lat=18.52&lng=73.85&radiusKm=10&sort=distance');
+    assert.equal(nearby.status, 200);
+    assert.ok(nearby.body.grounds.length > 0, 'no nearby ground returned');
+    const distances = nearby.body.grounds.map((ground: { distanceKm: number }) => ground.distanceKm);
+    assert.ok(distances.every((value: number) => value <= 10), 'radius filter returned a far ground');
+    assert.deepEqual(distances, [...distances].sort((a: number, b: number) => a - b), 'grounds are not sorted by distance');
+  });
+
+  await check('29. challenge needs a sport and saves every new field', async () => {
+    const missingSport = await request(app)
+      .post('/api/challenges')
+      .set('Authorization', `Bearer ${playerToken}`)
+      .send({ type: 'INDIVIDUAL', date: tomorrow(), time: '17:00', opponentPlayerId: otherPlayerId });
+    assert.equal(missingSport.status, 400);
+
+    const badFormat = await request(app)
+      .post('/api/challenges')
+      .set('Authorization', `Bearer ${playerToken}`)
+      .send({ type: 'INDIVIDUAL', sportId: 'football', format: 'Rapid', date: tomorrow(), time: '17:00', opponentPlayerId: otherPlayerId });
+    assert.equal(badFormat.status, 400);
+
+    const ground = (await request(app).get('/api/grounds/options?sport=football')).body.grounds[0];
+    assert.ok(ground, 'no ground option for football');
+    const created = await request(app)
+      .post('/api/challenges')
+      .set('Authorization', `Bearer ${playerToken}`)
+      .send({
+        type: 'INDIVIDUAL',
+        sportId: 'football',
+        title: 'Sunday seven a side',
+        challengeType: 'COMPETITIVE',
+        format: '7 vs 7',
+        description: 'Friendly but competitive football match.',
+        opponentPlayerId: otherPlayerId,
+        groundId: ground.id,
+        date: tomorrow(),
+        time: '18:00',
+        playersNeeded: 14,
+        rules: 'Two halves of 30 minutes.',
+        entryFee: 100,
+        prize: 'Team trophy',
+      });
+    assert.equal(created.status, 201, JSON.stringify(created.body));
+    const view = created.body.challenge;
+    assert.equal(view.title, 'Sunday seven a side');
+    assert.equal(view.sportName, 'Football');
+    assert.equal(view.challengeType, 'COMPETITIVE');
+    assert.equal(view.format, '7 vs 7');
+    assert.equal(view.playersNeeded, 14);
+    assert.equal(view.rules, 'Two halves of 30 minutes.');
+    assert.equal(view.entryFee, 100);
+    assert.equal(view.prize, 'Team trophy');
+    assert.equal(view.ground.id, ground.id);
+
+    const stored = db.prepare('SELECT sport_id, title, challenge_type, format, entry_fee FROM challenges WHERE id = ?').get(view.id) as {
+      sport_id: string; title: string; challenge_type: string; format: string; entry_fee: number;
+    };
+    assert.equal(stored.sport_id, 'football');
+    assert.equal(stored.title, 'Sunday seven a side');
+    assert.equal(stored.challenge_type, 'COMPETITIVE');
+    assert.equal(stored.format, '7 vs 7');
+    assert.equal(stored.entry_fee, 100);
+  });
+
+  await check('30. open challenge is discovered by sport and joined by another player', async () => {
+    const posted = await request(app)
+      .post('/api/challenges')
+      .set('Authorization', `Bearer ${playerToken}`)
+      .send({
+        type: 'INDIVIDUAL',
+        sportId: 'table-tennis',
+        title: 'Open table tennis game',
+        challengeType: 'FRIENDLY',
+        format: "Men's Singles",
+        open: true,
+        date: tomorrow(),
+        time: '19:00',
+        playersNeeded: 2,
+      });
+    assert.equal(posted.status, 201, JSON.stringify(posted.body));
+    assert.equal(posted.body.challenge.isOpen, true);
+    assert.equal(posted.body.challenge.opponent, null);
+
+    const discovered = await request(app)
+      .get('/api/challenges/discover?sport=table-tennis')
+      .set('Authorization', `Bearer ${otherPlayerToken}`);
+    assert.equal(discovered.status, 200);
+    const found = discovered.body.challenges.find((row: { id: string }) => row.id === posted.body.challenge.id);
+    assert.ok(found, 'open challenge not visible in discovery');
+    assert.equal(found.permissions.canJoin, true);
+
+    const otherOnly = await request(app)
+      .get('/api/challenges/discover?sport=table-tennis&date=1999-01-01')
+      .set('Authorization', `Bearer ${otherPlayerToken}`);
+    assert.equal(otherOnly.body.challenges.length, 0, 'date filter did not apply');
+
+    const joined = await request(app)
+      .post(`/api/challenges/${posted.body.challenge.id}/accept`)
+      .set('Authorization', `Bearer ${otherPlayerToken}`);
+    assert.equal(joined.status, 200, JSON.stringify(joined.body));
+    assert.ok(joined.body.matchId);
+    assert.equal(joined.body.challenge.opponent.id, otherPlayerId);
   });
 
   console.log(`\n[arenax] ${passed} passed, ${failures.length} failed.`);

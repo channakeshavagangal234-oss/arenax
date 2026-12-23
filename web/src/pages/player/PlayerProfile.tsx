@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiGet, apiPatch, apiPut } from '../../lib/api';
 import { dateLabel, statusStyle, titleCase } from '../../lib/format';
+import { formatsFor, sportIcon } from '../../lib/sports';
 import { Avatar, Card, ErrorNote, Field, Input, Loading, PageHeader, Select, Stat, StatusBadge, Textarea } from '../../components/ui';
 
 interface Profile {
@@ -20,7 +21,16 @@ interface Profile {
   achievements: string[];
   stats: { wins: number; losses: number; draws: number; matchesPlayed: number };
   settings: { privacyShowContact: boolean; notifyEmail: boolean; notifyPush: boolean };
-  sports: Array<{ id: string; name: string; category: string; skill_level: string }>;
+  sports: Array<{
+    id: string;
+    name: string;
+    category: string;
+    skill_level: string;
+    playingPosition?: string | null;
+    experienceYears?: number;
+    preferredFormat?: string | null;
+    interestType?: string;
+  }>;
   teams: Array<{ id: string; name: string; role: string; sport_name: string }>;
   rankings: Array<{ sport_name: string; points: number; rank_position: number; wins: number; losses: number }>;
   matches: Array<{ id: string; title: string; scheduled_at: string; status: string; result_summary: string | null }>;
@@ -46,7 +56,14 @@ export function PlayerProfile() {
     achievements: '',
     privacyShowContact: false,
   });
-  const [selectedSports, setSelectedSports] = useState<Record<string, string>>({});
+  interface SportPref {
+    skillLevel: string;
+    playingPosition: string;
+    experienceYears: number;
+    preferredFormat: string;
+    interestType: string;
+  }
+  const [selectedSports, setSelectedSports] = useState<Record<string, SportPref>>({});
 
   useEffect(() => {
     if (!profile.data) return;
@@ -63,7 +80,20 @@ export function PlayerProfile() {
       achievements: data.achievements.join(', '),
       privacyShowContact: data.settings?.privacyShowContact ?? false,
     });
-    setSelectedSports(Object.fromEntries(data.sports.map((sport) => [sport.id, sport.skill_level])));
+    setSelectedSports(
+      Object.fromEntries(
+        data.sports.map((sport) => [
+          sport.id,
+          {
+            skillLevel: sport.skill_level,
+            playingPosition: sport.playingPosition ?? '',
+            experienceYears: sport.experienceYears ?? 0,
+            preferredFormat: sport.preferredFormat ?? '',
+            interestType: sport.interestType ?? 'CASUAL',
+          },
+        ]),
+      ),
+    );
   }, [profile.data]);
 
   const save = useMutation({
@@ -97,15 +127,46 @@ export function PlayerProfile() {
   const saveSports = useMutation({
     mutationFn: () =>
       apiPut('/players/me/sports', {
-        sports: Object.entries(selectedSports).map(([sportId, skillLevel]) => ({ sportId, skillLevel })),
+        sports: Object.entries(selectedSports).map(([sportId, pref]) => ({
+          sportId,
+          skillLevel: pref.skillLevel,
+          playingPosition: pref.playingPosition || null,
+          experienceYears: pref.experienceYears,
+          preferredFormat: pref.preferredFormat || null,
+          interestType: pref.interestType,
+        })),
       }),
     onSuccess: () => {
-      setMessage('Sports saved.');
+      setMessage('Sports preferences saved.');
+      setError('');
       void queryClient.invalidateQueries({ queryKey: ['player-profile'] });
       void queryClient.invalidateQueries({ queryKey: ['player-home'] });
     },
-    onError: (caught) => setError(caught instanceof Error ? caught.message : 'Could not save sports.'),
+    onError: (caught) => {
+      setMessage('');
+      setError(caught instanceof Error ? caught.message : 'Could not save sports.');
+    },
   });
+
+  function toggleSport(sportId: string) {
+    setSelectedSports((current) => {
+      const next = { ...current };
+      if (next[sportId]) delete next[sportId];
+      else
+        next[sportId] = {
+          skillLevel: 'BEGINNER',
+          playingPosition: '',
+          experienceYears: 0,
+          preferredFormat: '',
+          interestType: 'CASUAL',
+        };
+      return next;
+    });
+  }
+
+  function updateSport(sportId: string, patch: Partial<SportPref>) {
+    setSelectedSports((current) => (current[sportId] ? { ...current, [sportId]: { ...current[sportId], ...patch } } : current));
+  }
 
   if (profile.isLoading) return <Loading rows={4} />;
   if (profile.isError) return <ErrorNote message={(profile.error as Error).message} onRetry={() => void profile.refetch()} />;
@@ -199,47 +260,129 @@ export function PlayerProfile() {
 
         <div className="space-y-6">
           <Card>
-            <h2 className="text-lg font-bold">Sports and skill</h2>
-            <p className="text-sm text-slate-600">Pick the sports you play. Other players use this to find you.</p>
-            <div className="mt-3 space-y-2">
+            <div className="flex items-start justify-between gap-2">
+              <div>
+                <h2 className="text-lg font-bold">Sports preferences</h2>
+                <p className="text-sm text-slate-600">Pick all the sports you play. Add skill, position and format for each one.</p>
+              </div>
+              <span className="chip shrink-0 bg-pitch-100 text-pitch-800">{Object.keys(selectedSports).length} selected</span>
+            </div>
+            <div className="mt-4 grid gap-3 sm:grid-cols-2">
               {(sports.data?.sports ?? []).map((sport) => {
                 const active = sport.id in selectedSports;
+                const pref = selectedSports[sport.id];
                 return (
-                  <div key={sport.id} className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2">
-                    <input
-                      type="checkbox"
-                      id={`sport-${sport.id}`}
-                      checked={active}
-                      onChange={(event) => {
-                        const next = { ...selectedSports };
-                        if (event.target.checked) next[sport.id] = 'INTERMEDIATE';
-                        else delete next[sport.id];
-                        setSelectedSports(next);
-                      }}
-                      className="h-4 w-4"
-                    />
-                    <label htmlFor={`sport-${sport.id}`} className="flex-1 text-sm">
-                      {sport.name} <span className="text-xs text-slate-400">({sport.category.toLowerCase()})</span>
-                    </label>
-                    {active ? (
-                      <select
-                        className="rounded-lg border border-slate-200 px-2 py-1 text-xs"
-                        value={selectedSports[sport.id]}
-                        onChange={(event) => setSelectedSports({ ...selectedSports, [sport.id]: event.target.value })}
-                        aria-label={`Skill level for ${sport.name}`}
+                  <div
+                    key={sport.id}
+                    className={`rounded-2xl border p-3 transition ${
+                      active ? 'border-pitch-500 bg-pitch-50/70' : 'border-slate-200 bg-white hover:border-pitch-300'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => toggleSport(sport.id)}
+                      aria-pressed={active}
+                      className="flex w-full items-center gap-3 text-left"
+                    >
+                      <span aria-hidden className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-white text-xl shadow-sm">
+                        {sportIcon(sport.id)}
+                      </span>
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-sm font-bold text-slate-800">{sport.name}</span>
+                        <span className="text-xs text-slate-500">{sport.category === 'INDOOR' ? 'Indoor' : 'Outdoor'}</span>
+                      </span>
+                      <span
+                        aria-hidden
+                        className={`flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-xs font-bold ${
+                          active ? 'border-pitch-600 bg-pitch-600 text-white' : 'border-slate-300 text-transparent'
+                        }`}
                       >
-                        <option value="BEGINNER">Beginner</option>
-                        <option value="INTERMEDIATE">Intermediate</option>
-                        <option value="ADVANCED">Advanced</option>
-                        <option value="PRO">Pro</option>
-                      </select>
+                        ✓
+                      </span>
+                    </button>
+                    {active && pref ? (
+                      <div className="mt-3 space-y-2 border-t border-pitch-100 pt-3">
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <label className="block">
+                            <span className="label">Skill level</span>
+                            <select
+                              className="input py-1.5 text-xs"
+                              value={pref.skillLevel}
+                              onChange={(event) => updateSport(sport.id, { skillLevel: event.target.value })}
+                              aria-label={`Skill level for ${sport.name}`}
+                            >
+                              <option value="BEGINNER">Beginner</option>
+                              <option value="INTERMEDIATE">Intermediate</option>
+                              <option value="ADVANCED">Advanced</option>
+                              <option value="PRO">Pro</option>
+                            </select>
+                          </label>
+                          <label className="block">
+                            <span className="label">Interest</span>
+                            <select
+                              className="input py-1.5 text-xs"
+                              value={pref.interestType}
+                              onChange={(event) => updateSport(sport.id, { interestType: event.target.value })}
+                              aria-label={`Interest for ${sport.name}`}
+                            >
+                              <option value="CASUAL">Casual</option>
+                              <option value="COMPETITIVE">Competitive</option>
+                            </select>
+                          </label>
+                        </div>
+                        <div className="grid gap-2 sm:grid-cols-2">
+                          <label className="block">
+                            <span className="label">Playing position</span>
+                            <Input
+                              className="py-1.5 text-xs"
+                              value={pref.playingPosition}
+                              onChange={(event) => updateSport(sport.id, { playingPosition: event.target.value })}
+                              placeholder="Forward, wicket keeper..."
+                            />
+                          </label>
+                          <label className="block">
+                            <span className="label">Experience (years)</span>
+                            <Input
+                              type="number"
+                              min={0}
+                              max={60}
+                              className="py-1.5 text-xs"
+                              value={pref.experienceYears}
+                              onChange={(event) => updateSport(sport.id, { experienceYears: Number(event.target.value) || 0 })}
+                            />
+                          </label>
+                        </div>
+                        <label className="block">
+                          <span className="label">Preferred format</span>
+                          <select
+                            className="input py-1.5 text-xs"
+                            value={pref.preferredFormat}
+                            onChange={(event) => updateSport(sport.id, { preferredFormat: event.target.value })}
+                            aria-label={`Preferred format for ${sport.name}`}
+                          >
+                            <option value="">Any format</option>
+                            {formatsFor(sport.id).map((format) => (
+                              <option key={format} value={format}>
+                                {format}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <button
+                          type="button"
+                          className="text-xs font-semibold text-rose-600 underline"
+                          onClick={() => toggleSport(sport.id)}
+                        >
+                          Remove {sport.name}
+                        </button>
+                      </div>
                     ) : null}
                   </div>
                 );
               })}
             </div>
-            <button type="button" className="btn-primary mt-3 w-full" onClick={() => saveSports.mutate()} disabled={saveSports.isPending}>
-              {saveSports.isPending ? 'Saving...' : 'Save sports'}
+            <button type="button" className="btn-primary mt-4 w-full" onClick={() => saveSports.mutate()} disabled={saveSports.isPending}>
+              {saveSports.isPending ? 'Saving...' : 'Save sports preferences'}
             </button>
           </Card>
 

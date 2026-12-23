@@ -7,6 +7,7 @@ import { all, run, transaction } from '../src/db.js';
 import { prepareDatabase } from '../src/app.js';
 import { id, nowIso, publicCode } from '../src/http.js';
 import { ingestKnowledge } from '../src/rag/knowledge.js';
+import { findCityByName } from '../src/services/locations.js';
 
 const SPORTS = [
   ['cricket', 'Cricket', 'OUTDOOR', 'TEAM', 11, 16],
@@ -161,12 +162,26 @@ async function main() {
     await makePlayer('Rohan Das', 'rohan@arenax.test', '+919000000014', '2004-11-30', 'INTERMEDIATE', ['football', 'chess'], 'Pune');
 
     // Grounds, facilities, courts
-    const makeGround = async (orgId: string, name: string, city: string, area: string, description: string) => {
+    const makeGround = async (
+      orgId: string,
+      name: string,
+      city: string,
+      area: string,
+      description: string,
+      latitude: number,
+      longitude: number,
+    ) => {
       const groundId = id('gnd');
+      const location = await findCityByName(area) ?? await findCityByName(city);
       await run(
-        `INSERT INTO grounds (id, organisation_id, name, description, address, city, area, open_time, close_time, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, '06:00', '22:00', 'ACTIVE', ?)`,
-        [groundId, orgId, name, description, `${area}, ${city}`, city, area, nowIso()],
+        `INSERT INTO grounds (id, organisation_id, name, description, address, city, area, open_time, close_time, status, created_at,
+           country_id, state_id, district_id, city_id, latitude, longitude)
+         VALUES (?, ?, ?, ?, ?, ?, ?, '06:00', '22:00', 'ACTIVE', ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          groundId, orgId, name, description, `${area}, ${city}`, city, area, nowIso(),
+          'co-in', location?.state_id ?? null, location?.district_id ?? null, location?.city_id ?? null,
+          latitude, longitude,
+        ],
       );
       return groundId;
     };
@@ -209,17 +224,17 @@ async function main() {
       return courtId;
     };
 
-    const cricketGround = await makeGround(greenfield.orgId, 'Greenfield Cricket Ground', 'Pune', 'Kothrud', 'Turf wicket with nets and a boundary.');
+    const cricketGround = await makeGround(greenfield.orgId, 'Greenfield Cricket Ground', 'Pune', 'Kothrud', 'Turf wicket with nets and a boundary.', 18.5074, 73.8077);
     const cricketFacility = await makeFacility(cricketGround, 'Main Ground', 'OUTDOOR', ['cricket', 'football'], 200);
     await makeCourt(cricketFacility, 'Main Turf', 1200, 'Natural turf');
     await makeCourt(cricketFacility, 'Practice Nets', 500, 'Cement');
 
-    const tennisGround = await makeGround(greenfield.orgId, 'Greenfield Tennis Courts', 'Pune', 'Baner', 'Two hard courts with floodlights.');
+    const tennisGround = await makeGround(greenfield.orgId, 'Greenfield Tennis Courts', 'Pune', 'Baner', 'Two hard courts with floodlights.', 18.559, 73.7868);
     const tennisFacility = await makeFacility(tennisGround, 'Tennis Arena', 'OUTDOOR', ['tennis'], 40);
     await makeCourt(tennisFacility, 'Court 1', 600, 'Hard');
     await makeCourt(tennisFacility, 'Court 2', 600, 'Hard');
 
-    const indoorGround = await makeGround(smashpoint.orgId, 'SmashPoint Indoor Arena', 'Mumbai', 'Andheri', 'Six indoor courts for badminton, chess and table tennis.');
+    const indoorGround = await makeGround(smashpoint.orgId, 'SmashPoint Indoor Arena', 'Mumbai', 'Andheri', 'Six indoor courts for badminton, chess and table tennis.', 19.1197, 72.8464);
     const badmintonFacility = await makeFacility(indoorGround, 'Badminton Hall', 'INDOOR', ['badminton', 'table-tennis'], 60);
     await makeCourt(badmintonFacility, 'Badminton 1', 400, 'Synthetic');
     await makeCourt(badmintonFacility, 'Badminton 2', 400, 'Synthetic');
@@ -258,9 +273,10 @@ async function main() {
     // One pending individual challenge: Diya challenges Aarav to chess tomorrow
     const challengeId = id('chl');
     await run(
-      `INSERT INTO challenges (id, type, sport_id, challenger_id, opponent_id, proposed_date, proposed_time, message,
-        status, expires_at, created_at)
-       VALUES (?, 'INDIVIDUAL', 'chess', ?, ?, ?, '17:00', 'Best of three rapid games at SmashPoint.', 'PENDING', ?, ?)`,
+      `INSERT INTO challenges (id, type, title, description, challenge_type, format, sport_id, challenger_id, opponent_id,
+        proposed_date, proposed_time, city, message, status, expires_at, created_at)
+       VALUES (?, 'INDIVIDUAL', 'Sunday rapid chess', 'Best of three rapid games at SmashPoint.', 'FRIENDLY', 'Rapid',
+        'chess', ?, ?, ?, '17:00', 'Pune', 'Best of three rapid games at SmashPoint.', 'PENDING', ?, ?)`,
       [challengeId, diya, aarav, datePlus(1), new Date(Date.now() + 7 * 86400000).toISOString(), nowIso()],
     );
     await run(`INSERT INTO challenge_participants (id, challenge_id, user_id, side) VALUES (?, ?, ?, 'CHALLENGER')`, [id('cpt'), challengeId, diya]);

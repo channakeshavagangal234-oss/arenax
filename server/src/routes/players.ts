@@ -42,12 +42,25 @@ async function loadPlayer(userId: string): Promise<UserRow> {
 }
 
 export async function playerSports(userId: string) {
-  return all<{ id: string; name: string; category: string; skill_level: string; is_preferred: number }>(
-    `SELECT s.id, s.name, s.category, ps.skill_level, ps.is_preferred
+  const rows = await all<Record<string, unknown>>(
+    `SELECT s.id, s.name, s.category, s.icon, ps.skill_level, ps.is_preferred,
+            ps.playing_position, ps.experience_years, ps.preferred_format, ps.interest_type
      FROM player_sports ps JOIN sports s ON s.id = ps.sport_id
      WHERE ps.user_id = ? ORDER BY ps.is_preferred DESC, s.name`,
     [userId],
   );
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    category: row.category,
+    icon: row.icon,
+    skill_level: row.skill_level,
+    is_preferred: row.is_preferred,
+    playingPosition: row.playing_position ?? null,
+    experienceYears: Number(row.experience_years ?? 0),
+    preferredFormat: row.preferred_format ?? null,
+    interestType: row.interest_type ?? 'CASUAL',
+  }));
 }
 
 export async function playerTeams(userId: string) {
@@ -202,21 +215,40 @@ playersRouter.put(
             z.object({
               sportId: z.string().min(1),
               skillLevel: z.enum(['BEGINNER', 'INTERMEDIATE', 'ADVANCED', 'PRO']).default('BEGINNER'),
+              playingPosition: z.string().max(60).nullable().optional(),
+              experienceYears: z.number().int().min(0).max(60).optional(),
+              preferredFormat: z.string().max(60).nullable().optional(),
+              interestType: z.enum(['CASUAL', 'COMPETITIVE']).default('CASUAL'),
             }),
           )
-          .max(12),
+          .max(18),
       })
       .parse(req.body);
     const userId = req.user!.id;
+    const seen = new Set<string>();
     await transaction(async () => {
       await run('DELETE FROM player_sports WHERE user_id = ?', [userId]);
       for (const sport of body.sports) {
+        if (seen.has(sport.sportId)) continue;
+        seen.add(sport.sportId);
         const exists = await one('SELECT 1 FROM sports WHERE id = ?', [sport.sportId]);
         if (!exists) continue;
         await run(
-          `INSERT INTO player_sports (user_id, sport_id, skill_level, is_preferred) VALUES (?, ?, ?, 1)
-           ON CONFLICT (user_id, sport_id) DO UPDATE SET skill_level = excluded.skill_level`,
-          [userId, sport.sportId, sport.skillLevel],
+          `INSERT INTO player_sports (user_id, sport_id, skill_level, is_preferred, playing_position,
+             experience_years, preferred_format, interest_type)
+           VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+           ON CONFLICT (user_id, sport_id) DO UPDATE SET skill_level = excluded.skill_level,
+             playing_position = excluded.playing_position, experience_years = excluded.experience_years,
+             preferred_format = excluded.preferred_format, interest_type = excluded.interest_type`,
+          [
+            userId,
+            sport.sportId,
+            sport.skillLevel,
+            sport.playingPosition ?? null,
+            sport.experienceYears ?? 0,
+            sport.preferredFormat ?? null,
+            sport.interestType,
+          ],
         );
       }
     });

@@ -13,7 +13,16 @@ interface HomeData {
     avatarUrl: string | null;
     city: string | null;
     skillLevel: string;
-    sports: Array<{ id: string; name: string; category: string }>;
+    sports: Array<{
+      id: string;
+      name: string;
+      category: string;
+      skill_level: string;
+      playingPosition?: string | null;
+      experienceYears?: number;
+      preferredFormat?: string | null;
+      interestType?: string;
+    }>;
     stats: { wins: number; losses: number; draws: number; matchesPlayed: number };
     rankings: Array<{ sport_name: string; points: number; rank_position: number }>;
     teams: Array<{ id: string; name: string; role: string }>;
@@ -39,10 +48,11 @@ export function PlayerHome() {
   const sports = useQuery({ queryKey: ['sports'], queryFn: () => apiGet<{ sports: Array<{ id: string; name: string; category: string }> }>('/sports') });
 
   const saveSports = useMutation({
-    mutationFn: (sportIds: string[]) => apiPut('/players/me/sports', { sports: sportIds.map((sportId) => ({ sportId, skillLevel: 'INTERMEDIATE' })) }),
+    mutationFn: (sports: Array<Record<string, unknown>>) => apiPut('/players/me/sports', { sports }),
     onSuccess: () => {
       setError('');
       void queryClient.invalidateQueries({ queryKey: ['player-home'] });
+      void queryClient.invalidateQueries({ queryKey: ['player-profile'] });
     },
     onError: (caught) => setError(caught instanceof Error ? caught.message : 'Could not save your sports.'),
   });
@@ -66,10 +76,20 @@ export function PlayerHome() {
   const firstName = data.profile.fullName.split(' ')[0];
 
   function toggleSport(sportId: string) {
-    const next = new Set(selected);
-    if (next.has(sportId)) next.delete(sportId);
-    else next.add(sportId);
-    saveSports.mutate([...next]);
+    // Keep the detailed preferences from My profile when toggling here.
+    const current = data.profile.sports.map((sport) => ({
+      sportId: sport.id,
+      skillLevel: sport.skill_level,
+      playingPosition: sport.playingPosition ?? null,
+      experienceYears: sport.experienceYears ?? 0,
+      preferredFormat: sport.preferredFormat ?? null,
+      interestType: sport.interestType ?? 'CASUAL',
+    }));
+    if (selected.has(sportId)) {
+      saveSports.mutate(current.filter((sport) => sport.sportId !== sportId));
+    } else {
+      saveSports.mutate([...current, { sportId, skillLevel: 'BEGINNER', playingPosition: null, experienceYears: 0, preferredFormat: null, interestType: 'CASUAL' }]);
+    }
   }
 
   return (
@@ -106,7 +126,7 @@ export function PlayerHome() {
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
             <h2 className="text-lg font-bold">Your sports</h2>
-            <p className="text-sm text-slate-600">Your picks filter grounds, slots, teams and challenges.</p>
+            <p className="text-sm text-slate-600">Your picks filter grounds, slots, teams and challenges. Set skill, position and format in My profile.</p>
           </div>
           {saveSports.isPending ? <span className="text-xs text-slate-500">Saving...</span> : null}
         </div>

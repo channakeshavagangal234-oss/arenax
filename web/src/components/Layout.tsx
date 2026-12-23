@@ -15,7 +15,7 @@ interface NavItem {
 
 const NAV: Record<Role, NavItem[]> = {
   PLAYER: [
-    { to: '/player/welcome', label: 'Welcome', icon: '★' },
+    { to: '/player/welcome', label: 'Welcome', icon: '✓' },
     { to: '/player', label: 'Home', icon: '⌂', end: true },
     { to: '/player/profile', label: 'My profile', icon: '☺' },
     { to: '/player/grounds', label: 'Ground booking', icon: '⌖' },
