@@ -1,6 +1,5 @@
 import { config } from './env.js';
 import { createApp, prepareDatabase } from './app.js';
-import { deliveryStatus } from './services/otpDelivery.js';
 
 await prepareDatabase(true);
 const app = createApp();
@@ -8,11 +7,11 @@ const app = createApp();
 const server = app.listen(config.port, '127.0.0.1', () => {
   console.log(`[arenax] API on http://127.0.0.1:${config.port} (${config.env})`);
   console.log(`[arenax] database: ${config.databaseFile}`);
-  const delivery = deliveryStatus();
-  const ready = Object.entries(delivery).filter(([, on]) => on).map(([name]) => name);
-  if (ready.length) console.log(`[arenax] OTP delivery providers: ${ready.join(', ')}`);
-  else if (config.env !== 'production') console.log('[arenax] development mode: no OTP provider set, codes go to this server log only');
-  else console.warn('[arenax] WARNING: no OTP delivery provider is set. OTP sign-in will fail in production.');
+  if (config.exposeOtp) console.log('[arenax] development mode: OTP codes are returned by the API');
+  if (config.googleClientId) console.log('[arenax] Google sign-in: ready');
+  else console.warn('[arenax] Google sign-in: NOT configured. Set GOOGLE_CLIENT_ID.');
+  if (config.googleMapsApiKey) console.log('[arenax] Google Maps: ready');
+  else console.warn('[arenax] Google Maps: NOT configured. Set GOOGLE_MAPS_API_KEY.');
 });
 
 function shutdown(signal: string) {

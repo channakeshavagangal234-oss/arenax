@@ -52,13 +52,6 @@ async function main() {
   execSync('npx tsx scripts/seed.ts', { cwd: process.cwd(), env: { ...process.env, DATABASE_FILE: TEST_DB }, stdio: 'pipe' });
 
   const { createApp } = await import('../src/app.js');
-  const { setDevOtpSink } = await import('../src/services/otpDelivery.js');
-  const otpInbox: Array<{ channel: string; destination: string; code: string; purpose: string }> = [];
-  // Development-only test hook: captures the code the server would write to its own log.
-  // Nothing is returned by the API.
-  setDevOtpSink((message) => {
-    otpInbox.push({ channel: message.channel, destination: message.destination, code: message.code, purpose: message.purpose });
-  });
   const app: Express = createApp();
   const db = new DatabaseSync(path.join(process.cwd(), TEST_DB));
 
@@ -109,16 +102,12 @@ async function main() {
       email,
     });
     assert.equal(start.status, 201, JSON.stringify(start.body));
-    assert.equal(start.body.devOtp, undefined, 'the OTP must never be returned by the API');
-    assert.equal(start.body.code, undefined, 'the OTP must never be returned by the API');
-    assert.match(String(start.body.message), /OTP has been sent to your registered email address/);
-    const sent = [...otpInbox].reverse().find((entry) => entry.purpose === 'REGISTER' && entry.destination === email);
-    assert.ok(sent, 'no registration OTP was produced for the email');
+    assert.match(String(start.body.devOtp), /^\d{6}$/);
 
     const wrong = await request(app).post('/api/auth/register/verify').send({ registrationId: start.body.registrationId, code: '000000' });
     assert.equal(wrong.status, 400);
 
-    const verified = await request(app).post('/api/auth/register/verify').send({ registrationId: start.body.registrationId, code: sent!.code });
+    const verified = await request(app).post('/api/auth/register/verify').send({ registrationId: start.body.registrationId, code: start.body.devOtp });
     assert.equal(verified.status, 201, JSON.stringify(verified.body));
     assert.match(verified.body.user.playerId, /^AXP-/);
   });
@@ -423,58 +412,46 @@ async function main() {
     assert.equal((await login('rohan@arenax.test', 'Player@123')).status, 200);
   });
 
-  await check('25. OTP login by mobile number hides the code and rejects reuse', async () => {
+  await check('25. password reset OTP by mobile number returns the code in development and rejects reuse', async () => {
     const mobile = '+919000000013';
-    const asked = await request(app).post('/api/auth/otp/login/request').send({ identifier: mobile });
+    const asked = await request(app).post('/api/auth/otp/request').send({ identifier: mobile });
     assert.equal(asked.status, 200, JSON.stringify(asked.body));
-    assert.equal(asked.body.devOtp, undefined, 'OTP must not be in the response');
-    assert.equal(asked.body.code, undefined, 'OTP must not be in the response');
-    assert.match(String(asked.body.message), /OTP has been sent to your registered mobile number/);
-    const sent = [...otpInbox].reverse().find((entry) => entry.purpose === 'LOGIN' && entry.destination === mobile);
-    assert.ok(sent, 'no login OTP was produced for the mobile number');
-    assert.match(sent!.code, /^\d{6}$/);
+    assert.match(String(asked.body.devOtp), /^\d{6}$/);
 
-    const wrong = await request(app).post('/api/auth/otp/login/verify').send({ identifier: mobile, code: '000000' });
+    const wrong = await request(app).post('/api/auth/otp/verify').send({ identifier: mobile, code: '000000' });
     assert.equal(wrong.status, 400);
 
-    const ok = await request(app).post('/api/auth/otp/login/verify').send({ identifier: mobile, code: sent!.code });
+    const ok = await request(app).post('/api/auth/otp/verify').send({ identifier: mobile, code: asked.body.devOtp });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
-    assert.ok(ok.body.token);
-    assert.equal(ok.body.user.email, 'meera@arenax.test');
+    assert.ok(ok.body.resetToken);
 
-    const reused = await request(app).post('/api/auth/otp/login/verify').send({ identifier: mobile, code: sent!.code });
+    const reused = await request(app).post('/api/auth/otp/verify').send({ identifier: mobile, code: asked.body.devOtp });
     assert.equal(reused.status, 400);
   });
 
-  await check('26. OTP login by email rejects an expired code and resend sends a new one', async () => {
+  await check('26. password reset OTP by email rejects an expired code and accepts a new one', async () => {
     const email = 'rohan@arenax.test';
-    const asked = await request(app).post('/api/auth/otp/login/request').send({ identifier: email });
+    const asked = await request(app).post('/api/auth/otp/request').send({ identifier: email });
     assert.equal(asked.status, 200, JSON.stringify(asked.body));
-    assert.match(String(asked.body.message), /OTP has been sent to your registered email address/);
-    const first = [...otpInbox].reverse().find((entry) => entry.purpose === 'LOGIN' && entry.destination === email);
-    assert.ok(first, 'no login OTP was produced for the email');
+    assert.match(String(asked.body.devOtp), /^\d{6}$/);
+    const first = String(asked.body.devOtp);
 
     // Expire the code, then try it: it must be rejected.
-    db.prepare(`UPDATE otp_codes SET expires_at = ? WHERE purpose = 'LOGIN' AND destination = ? AND consumed_at IS NULL`).run(
+    db.prepare(`UPDATE otp_codes SET expires_at = ? WHERE purpose = 'RESET' AND destination = ? AND consumed_at IS NULL`).run(
       new Date(Date.now() - 60_000).toISOString(),
       email,
     );
-    const expired = await request(app).post('/api/auth/otp/login/verify').send({ identifier: email, code: first!.code });
+    const expired = await request(app).post('/api/auth/otp/verify').send({ identifier: email, code: first });
     assert.equal(expired.status, 400);
     assert.match(String(expired.body.error.message), /expired/i);
 
-    // Move the last send time back so the 30 second cooldown is over, then resend.
-    db.prepare(`UPDATE otp_codes SET created_at = ? WHERE purpose = 'LOGIN' AND destination = ?`).run(
-      new Date(Date.now() - 5 * 60_000).toISOString(),
-      email,
-    );
-    const resent = await request(app).post('/api/auth/otp/login/resend').send({ identifier: email });
-    assert.equal(resent.status, 200, JSON.stringify(resent.body));
-    assert.equal(resent.body.devOtp, undefined);
-    const second = [...otpInbox].reverse().find((entry) => entry.purpose === 'LOGIN' && entry.destination === email);
-    assert.ok(second && second.code !== first!.code, 'resend did not create a new code');
-    const ok = await request(app).post('/api/auth/otp/login/verify').send({ identifier: email, code: second!.code });
+    const again = await request(app).post('/api/auth/otp/request').send({ identifier: email });
+    assert.equal(again.status, 200, JSON.stringify(again.body));
+    assert.match(String(again.body.devOtp), /^\d{6}$/);
+    assert.notEqual(String(again.body.devOtp), first, 'a new request did not create a new code');
+    const ok = await request(app).post('/api/auth/otp/verify').send({ identifier: email, code: again.body.devOtp });
     assert.equal(ok.status, 200, JSON.stringify(ok.body));
+    assert.ok(ok.body.resetToken);
   });
 
   await check('27. player sports preferences save, reload and update', async () => {

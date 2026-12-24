@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
 import { apiPost } from '../../lib/api';
 import { ErrorNote, Field, Input, SuccessNote } from '../../components/ui';
@@ -10,26 +10,17 @@ export function Forgot() {
   const [code, setCode] = useState('');
   const [resetToken, setResetToken] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [message, setMessage] = useState('');
-  const [countdown, setCountdown] = useState(0);
+  const [devOtp, setDevOtp] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
-  useEffect(() => {
-    if (countdown <= 0) return;
-    const timer = window.setInterval(() => setCountdown((value) => (value > 0 ? value - 1 : 0)), 1000);
-    return () => window.clearInterval(timer);
-  }, [countdown]);
-
-  async function sendCode(event?: React.FormEvent) {
-    event?.preventDefault();
+  async function request(event: React.FormEvent) {
+    event.preventDefault();
     setError('');
     setBusy(true);
     try {
-      const data = await apiPost<{ message: string; resendAfterSeconds: number }>('/auth/otp/request', { identifier });
-      setMessage(data.message);
-      setCountdown(data.resendAfterSeconds ?? 30);
-      setCode('');
+      const data = await apiPost<{ devOtp?: string }>('/auth/otp/request', { identifier });
+      setDevOtp(data.devOtp ?? '');
       setStage('verify');
     } catch (caught) {
       setError(caught instanceof Error ? caught.message : 'Could not send a code.');
@@ -76,42 +67,26 @@ export function Forgot() {
         <h1 className="mt-3 text-2xl font-bold tracking-tight">Reset your password</h1>
 
         {stage === 'request' ? (
-          <form className="mt-5 space-y-4" onSubmit={sendCode}>
+          <form className="mt-5 space-y-4" onSubmit={request}>
             <Field label="Email or mobile number">
               <Input value={identifier} onChange={(event) => setIdentifier(event.target.value)} required />
             </Field>
             {error ? <ErrorNote message={error} /> : null}
             <button className="btn-primary w-full" disabled={busy}>
-              {busy ? 'Sending OTP...' : 'Send OTP'}
+              {busy ? 'Sending...' : 'Send code'}
             </button>
           </form>
         ) : null}
 
         {stage === 'verify' ? (
           <form className="mt-5 space-y-4" onSubmit={verify}>
-            <SuccessNote message={message} />
-            <Field label="6 digit OTP" hint="The code expires in 5 minutes.">
-              <Input
-                value={code}
-                onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))}
-                inputMode="numeric"
-                autoComplete="one-time-code"
-                placeholder="Enter 6 digit code"
-                maxLength={6}
-                required
-              />
+            {devOtp ? <SuccessNote message={`Development mode: your code is ${devOtp}.`} /> : null}
+            <Field label="6 digit code">
+              <Input value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, '').slice(0, 6))} required />
             </Field>
             {error ? <ErrorNote message={error} /> : null}
             <button className="btn-primary w-full" disabled={busy || code.length !== 6}>
-              {busy ? 'Checking...' : 'Verify OTP'}
-            </button>
-            <button
-              type="button"
-              className="btn-ghost w-full disabled:cursor-not-allowed disabled:opacity-50"
-              disabled={busy || countdown > 0}
-              onClick={() => void sendCode()}
-            >
-              {countdown > 0 ? `Resend OTP in ${countdown}s` : 'Resend OTP'}
+              {busy ? 'Checking...' : 'Verify code'}
             </button>
           </form>
         ) : null}

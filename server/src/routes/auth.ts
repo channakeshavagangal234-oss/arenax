@@ -23,13 +23,12 @@ import {
   id,
   isoPlusMinutes,
   makeOtp,
-  maskDestination,
   nowIso,
   publicCode,
   unauthorized,
 } from '../http.js';
 import { notify } from '../notify.js';
-import { deliverOtp, type OtpChannel } from '../services/otpDelivery.js';
+import { verifyGoogleIdToken } from '../services/googleAuth.js';
 
 export const authRouter = Router();
 
@@ -41,66 +40,16 @@ const passwordRule = z
 
 const mobileRule = z.string().regex(/^\+?[0-9]{10,15}$/, 'Enter a valid mobile number.');
 
-type OtpPurpose = 'REGISTER' | 'RESET' | 'LOGIN' | 'PROFILE';
-
-function otpExpiryIso(): string {
-  return isoPlusMinutes(config.otpExpiryMinutes);
+function otpPayload(code: string) {
+  return config.exposeOtp ? { devOtp: code } : {};
 }
 
-function otpSecondsLeft(expiresAt: unknown): number {
-  return Math.max(0, Math.ceil((new Date(String(expiresAt)).getTime() - Date.now()) / 1000));
-}
-
-/** A new code needs a short pause after the last one, so a user cannot spam sends. */
-async function enforceOtpCooldown(purpose: OtpPurpose, destination: string): Promise<void> {
-  const recent = await one<{ created_at: string }>(
-    `SELECT created_at FROM otp_codes WHERE destination = ? AND purpose = ? ORDER BY created_at DESC LIMIT 1`,
-    [destination, purpose],
-  );
-  if (!recent) return;
-  const waitMs = new Date(String(recent.created_at)).getTime() + config.otpResendSeconds * 1000 - Date.now();
-  if (waitMs > 0) {
-    throw new HttpError(429, `Wait ${Math.ceil(waitMs / 1000)} seconds before you ask for a new code.`, 'COOLDOWN');
-  }
-}
-
-/** Creates a hashed 6 digit code, invalidates older unused codes and sends it to the user. */
-async function issueOtp(params: {
-  userId: string | null;
-  destination: string;
-  channel: OtpChannel;
-  purpose: OtpPurpose;
-}): Promise<{ code: string; expiresAt: string }> {
-  await enforceOtpCooldown(params.purpose, params.destination);
-  const code = makeOtp();
-  const expiresAt = otpExpiryIso();
-  if (params.userId) {
-    await run(`UPDATE otp_codes SET consumed_at = ? WHERE user_id = ? AND purpose = ? AND consumed_at IS NULL`, [
-      nowIso(),
-      params.userId,
-      params.purpose,
-    ]);
-  }
-  await run(
-    `INSERT INTO otp_codes (id, user_id, destination, channel, purpose, code_hash, expires_at, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    [id('otp'), params.userId, params.destination, params.channel, params.purpose, hashOtp(code), expiresAt, nowIso()],
-  );
-  await deliverOtp({ channel: params.channel, destination: params.destination, code, purpose: params.purpose });
-  return { code, expiresAt };
-}
-
-/**
- * Checks one stored code. Counts the attempt first, so wrong guesses add up.
- * Returns an error message when the code is not valid.
- */
-async function checkStoredOtp(row: Record<string, unknown>, code: string): Promise<string | null> {
-  if (row.consumed_at) return 'This code was already used. Request a new one.';
-  if (new Date(String(row.expires_at)).getTime() < Date.now()) return 'This code expired. Request a new one.';
-  if (Number(row.attempts) >= config.otpMaxAttempts) return 'Too many wrong codes. Request a new one.';
-  await run('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?', [row.id]);
-  if (hashOtp(code) !== row.code_hash) return 'The code is not correct.';
-  return null;
+/** One lookup used by every sign-in route. */
+async function findUser(identifier: string): Promise<Record<string, unknown> | null> {
+  return (await one<Record<string, unknown>>(
+    'SELECT * FROM users WHERE lower(email) = lower(?) OR mobile = ? LIMIT 1',
+    [identifier, identifier],
+  )) ?? null;
 }
 
 async function publicUser(userId: string) {
@@ -185,10 +134,7 @@ authRouter.post(
     }
 
     const passwordHash = await hashPassword(body.password);
-    const destination = (email ?? mobile)!;
-    const channel: OtpChannel = body.channel;
-    const { code, expiresAt } = await issueOtp({ userId: null, destination, channel, purpose: 'REGISTER' });
-
+    const code = makeOtp();
     const registrationId = id('reg');
     await run(
       `INSERT INTO pending_registrations (id, full_name, date_of_birth, email, mobile, password_hash, channel, code_hash, expires_at, created_at)
@@ -202,21 +148,23 @@ authRouter.post(
         passwordHash,
         body.channel,
         hashOtp(code),
-        expiresAt,
+        isoPlusMinutes(10),
         nowIso(),
       ],
     );
 
+    await run(
+      `INSERT INTO otp_codes (id, user_id, destination, channel, purpose, code_hash, expires_at, created_at)
+       VALUES (?, NULL, ?, ?, 'REGISTER', ?, ?, ?)`,
+      [id('otp'), email ?? mobile, body.channel, hashOtp(code), isoPlusMinutes(10), nowIso()],
+    );
+
     res.status(201).json({
       registrationId,
-      destination: maskDestination(channel, destination),
-      channel,
-      message:
-        channel === 'EMAIL'
-          ? 'OTP has been sent to your registered email address.'
-          : 'OTP has been sent to your registered mobile number.',
-      expiresInSeconds: config.otpExpiryMinutes * 60,
-      resendAfterSeconds: config.otpResendSeconds,
+      destination: email ?? mobile,
+      channel: body.channel,
+      expiresInSeconds: 600,
+      ...otpPayload(code),
     });
   }),
 );
@@ -231,7 +179,7 @@ authRouter.post(
       body.registrationId,
     ]);
     if (!pending) throw badRequest('Registration not found. Start again.');
-    if (Number(pending.attempts) >= config.otpMaxAttempts) throw badRequest('Too many wrong codes. Start again.');
+    if (pending.attempts && Number(pending.attempts) >= 5) throw badRequest('Too many wrong codes. Start again.');
     if (new Date(String(pending.expires_at)).getTime() < Date.now()) {
       throw badRequest('This code expired. Request a new one.');
     }
@@ -264,10 +212,6 @@ authRouter.post(
       );
       await run('INSERT INTO player_profiles (user_id, updated_at) VALUES (?, ?)', [userId, nowIso()]);
       await run('DELETE FROM pending_registrations WHERE id = ?', [body.registrationId]);
-      await run(
-        `UPDATE otp_codes SET consumed_at = ? WHERE purpose = 'REGISTER' AND destination = ? AND consumed_at IS NULL`,
-        [nowIso(), String(pending.email ?? pending.mobile)],
-      );
       return signToken({ id: userId, role: 'PLAYER' });
     });
 
@@ -292,24 +236,80 @@ authRouter.post(
       body.registrationId,
     ]);
     if (!pending) throw badRequest('Registration not found. Start again.');
-    const destination = String(pending.email ?? pending.mobile);
-    await enforceRateLimit('otp-request', destination, 4, 15);
-    const { code, expiresAt } = await issueOtp({
-      userId: null,
-      destination,
-      channel: pending.channel as OtpChannel,
-      purpose: 'REGISTER',
-    });
+    await enforceRateLimit('otp-request', String(pending.email ?? pending.mobile), 4, 15);
+    const code = makeOtp();
     await run('UPDATE pending_registrations SET code_hash = ?, expires_at = ?, attempts = 0 WHERE id = ?', [
       hashOtp(code),
-      expiresAt,
+      isoPlusMinutes(10),
       body.registrationId,
     ]);
-    res.json({
-      ok: true,
-      destination: maskDestination(pending.channel as OtpChannel, destination),
-      expiresInSeconds: config.otpExpiryMinutes * 60,
-      resendAfterSeconds: config.otpResendSeconds,
+    res.json({ ok: true, expiresInSeconds: 600, ...otpPayload(code) });
+  }),
+);
+
+authRouter.post(
+  '/google',
+  asyncH(async (req, res) => {
+    const body = z.object({ credential: z.string().min(20) }).parse(req.body);
+    const profile = await verifyGoogleIdToken(body.credential);
+    const fullName = z
+      .string()
+      .trim()
+      .min(2, 'Google did not share a usable name. Use password or OTP sign-in instead.')
+      .parse(profile.name);
+    await enforceRateLimit('google-login', profile.email, 10, 15);
+
+    let user = await one<Record<string, unknown>>('SELECT * FROM users WHERE lower(email) = lower(?)', [profile.email]);
+    let created = false;
+    if (!user) {
+      // A new Google user starts as a player. Other roles are made by an admin or owner.
+      const userId = id('usr');
+      const playerId = publicCode('AXP');
+      const now = nowIso();
+      await transaction(async () => {
+        await run(
+          `INSERT INTO users (id, role, full_name, email, mobile, password_hash, date_of_birth, status,
+            player_id, email_verified, mobile_verified, avatar_url, last_login_at, created_at, updated_at)
+           VALUES (?, 'PLAYER', ?, ?, NULL, '!google-oauth', NULL, 'ACTIVE', ?, 1, 0, ?, ?, ?, ?)`,
+          [userId, fullName, profile.email, playerId, profile.picture, now, now, now],
+        );
+        await run('INSERT INTO player_profiles (user_id, updated_at) VALUES (?, ?)', [userId, now]);
+      });
+      user = await one<Record<string, unknown>>('SELECT * FROM users WHERE id = ?', [userId]);
+      created = true;
+      await notify({
+        userId,
+        type: 'REGISTRATION',
+        title: 'Welcome to ArenaX',
+        body: `Your player ID is ${playerId}. Pick your sports to get started.`,
+        link: '/player',
+      });
+      await audit(
+        { id: userId, role: 'PLAYER', fullName, status: 'ACTIVE' },
+        'REGISTER_PLAYER',
+        'USER',
+        userId,
+        { provider: 'GOOGLE' },
+        req.ip,
+      );
+    }
+    if (!user) throw unauthorized();
+    if (user.status === 'SUSPENDED') throw forbidden('This account is suspended. Contact support.');
+
+    const role = user.role as Role;
+    await run('UPDATE users SET last_login_at = ?, email_verified = 1 WHERE id = ?', [nowIso(), user.id]);
+    await audit(
+      { id: String(user.id), role, fullName: String(user.full_name), status: String(user.status) },
+      'LOGIN_GOOGLE',
+      'USER',
+      String(user.id),
+      { role, created },
+      req.ip,
+    );
+
+    res.status(created ? 201 : 200).json({
+      token: signToken({ id: String(user.id), role }),
+      user: await publicUser(String(user.id)),
     });
   }),
 );
@@ -330,10 +330,7 @@ authRouter.post(
     const identifier = body.identifier.trim();
     await enforceRateLimit('login', identifier.toLowerCase(), 10, 15);
 
-    const user = await one<Record<string, unknown>>(
-      `SELECT * FROM users WHERE lower(email) = lower(?) OR mobile = ? LIMIT 1`,
-      [identifier, identifier],
-    );
+    const user = await findUser(identifier);
     if (!user) throw unauthorized('Email, mobile number or password is not correct.');
     if (user.status === 'SUSPENDED') throw forbidden('This account is suspended. Contact support.');
 
@@ -354,120 +351,6 @@ authRouter.post(
   }),
 );
 
-/** Shared by the OTP sign-in request and resend routes. */
-async function sendLoginOtp(identifier: string) {
-  const channel: OtpChannel = identifier.includes('@') ? 'EMAIL' : 'MOBILE';
-  const user =
-    channel === 'EMAIL'
-      ? await one<Record<string, unknown>>('SELECT id, email, mobile, status FROM users WHERE lower(email) = lower(?)', [
-          identifier,
-        ])
-      : await one<Record<string, unknown>>('SELECT id, email, mobile, status FROM users WHERE mobile = ?', [identifier]);
-  const destination =
-    channel === 'EMAIL'
-      ? (user?.email as string | null | undefined) ?? identifier
-      : (user?.mobile as string | null | undefined) ?? identifier;
-
-  if (user && user.status !== 'SUSPENDED') {
-    await issueOtp({ userId: String(user.id), destination, channel, purpose: 'LOGIN' });
-  }
-
-  // Same answer for every identifier so the response does not reveal whether an account exists.
-  return {
-    ok: true,
-    channel,
-    destination: maskDestination(channel, destination),
-    message:
-      channel === 'EMAIL'
-        ? 'OTP has been sent to your registered email address.'
-        : 'OTP has been sent to your registered mobile number.',
-    expiresInSeconds: config.otpExpiryMinutes * 60,
-    resendAfterSeconds: config.otpResendSeconds,
-  };
-}
-
-authRouter.post(
-  '/otp/login/request',
-  asyncH(async (req, res) => {
-    const body = z.object({ identifier: z.string().min(3).max(120) }).parse(req.body);
-    const identifier = body.identifier.trim();
-    await enforceRateLimit('otp-request', identifier.toLowerCase(), 4, 15);
-    res.json(await sendLoginOtp(identifier));
-  }),
-);
-
-authRouter.post(
-  '/otp/login/resend',
-  asyncH(async (req, res) => {
-    const body = z.object({ identifier: z.string().min(3).max(120) }).parse(req.body);
-    const identifier = body.identifier.trim();
-    await enforceRateLimit('otp-request', identifier.toLowerCase(), 4, 15);
-    res.json(await sendLoginOtp(identifier));
-  }),
-);
-
-authRouter.post(
-  '/otp/login/verify',
-  asyncH(async (req, res) => {
-    const body = z
-      .object({
-        identifier: z.string().min(3).max(120),
-        code: z.string().length(6),
-        role: z.enum(['PLAYER', 'FACULTY', 'OWNER', 'ADMIN']).optional(),
-        facultyId: z.string().optional(),
-        orgCode: z.string().optional(),
-      })
-      .parse(req.body);
-    const identifier = body.identifier.trim();
-    await enforceRateLimit('otp-login-verify', identifier.toLowerCase(), 8, 15);
-
-    const user = await one<Record<string, unknown>>(
-      `SELECT * FROM users WHERE lower(email) = lower(?) OR mobile = ? LIMIT 1`,
-      [identifier, identifier],
-    );
-    if (!user) throw badRequest('The code is not correct.');
-    if (user.status === 'SUSPENDED') throw forbidden('This account is suspended. Contact support.');
-
-    const otp = await one<Record<string, unknown>>(
-      `SELECT * FROM otp_codes WHERE user_id = ? AND purpose = 'LOGIN'
-       ORDER BY created_at DESC LIMIT 1`,
-      [user.id],
-    );
-    if (!otp) throw badRequest('Request a new code.');
-    const problem = await checkStoredOtp(otp, body.code);
-    if (problem) throw badRequest(problem);
-    await run('UPDATE otp_codes SET consumed_at = ? WHERE id = ?', [nowIso(), otp.id]);
-
-    const role = (body.role ?? user.role) as Role;
-    if (role !== user.role) {
-      throw forbidden(`This account is registered as ${String(user.role).toLowerCase()}.`);
-    }
-    await checkRoleExtras(user, role, body);
-
-    const channel: OtpChannel = identifier.includes('@') ? 'EMAIL' : 'MOBILE';
-    await run(
-      channel === 'EMAIL'
-        ? 'UPDATE users SET last_login_at = ?, email_verified = 1 WHERE id = ?'
-        : 'UPDATE users SET last_login_at = ?, mobile_verified = 1 WHERE id = ?',
-      [nowIso(), user.id],
-    );
-    await audit(
-      { id: String(user.id), role, fullName: String(user.full_name), status: String(user.status) },
-      'LOGIN_OTP',
-      'USER',
-      String(user.id),
-      { role, channel },
-      req.ip,
-    );
-
-    res.json({
-      token: signToken({ id: String(user.id), role }),
-      user: await publicUser(String(user.id)),
-      expiresInSeconds: otpSecondsLeft(otp.expires_at),
-    });
-  }),
-);
-
 authRouter.post(
   '/otp/request',
   asyncH(async (req, res) => {
@@ -476,21 +359,24 @@ authRouter.post(
     await enforceRateLimit('otp-request', identifier.toLowerCase(), 4, 15);
 
     const user = await one<Record<string, unknown>>(
-      'SELECT id, email, mobile, status FROM users WHERE lower(email) = lower(?) OR mobile = ? LIMIT 1',
+      'SELECT id, email, mobile FROM users WHERE lower(email) = lower(?) OR mobile = ? LIMIT 1',
       [identifier, identifier],
     );
-    if (user && user.status !== 'SUSPENDED') {
-      const channel: OtpChannel =
-        user.email && String(user.email).toLowerCase() === identifier.toLowerCase() ? 'EMAIL' : 'MOBILE';
-      const destination = channel === 'EMAIL' ? String(user.email) : String(user.mobile ?? identifier);
-      await issueOtp({ userId: String(user.id), destination, channel, purpose: 'RESET' });
+    // Do not reveal whether the account exists.
+    const code = makeOtp();
+    if (user) {
+      const channel = String(user.email ?? '').toLowerCase() === identifier.toLowerCase() || !user.mobile ? 'EMAIL' : 'MOBILE';
+      await run(
+        `INSERT INTO otp_codes (id, user_id, destination, channel, purpose, code_hash, expires_at, created_at)
+         VALUES (?, ?, ?, ?, 'RESET', ?, ?, ?)`,
+        [id('otp'), user.id, identifier, channel, hashOtp(code), isoPlusMinutes(10), nowIso()],
+      );
     }
-    // Do not reveal whether the account exists. No code is returned in the response.
     res.json({
       ok: true,
       message: 'If that account exists, a 6 digit code was sent.',
-      expiresInSeconds: config.otpExpiryMinutes * 60,
-      resendAfterSeconds: config.otpResendSeconds,
+      expiresInSeconds: 600,
+      ...(user ? otpPayload(code) : {}),
     });
   }),
 );
@@ -506,17 +392,19 @@ authRouter.post(
     );
     if (!user) throw badRequest('The code is not correct.');
     const otp = await one<Record<string, unknown>>(
-      `SELECT * FROM otp_codes WHERE user_id = ? AND purpose = 'RESET'
-       ORDER BY created_at DESC LIMIT 1`,
+      `SELECT * FROM otp_codes WHERE user_id = ? AND purpose = 'RESET' AND consumed_at IS NULL
+       ORDER BY expires_at DESC, created_at DESC LIMIT 1`,
       [user.id],
     );
     if (!otp) throw badRequest('Request a new code.');
-    const problem = await checkStoredOtp(otp, body.code);
-    if (problem) throw badRequest(problem);
+    if (new Date(String(otp.expires_at)).getTime() < Date.now()) throw badRequest('This code expired.');
+    if (Number(otp.attempts) >= 5) throw badRequest('Too many attempts. Request a new code.');
+    await run('UPDATE otp_codes SET attempts = attempts + 1 WHERE id = ?', [otp.id]);
+    if (hashOtp(body.code) !== otp.code_hash) throw badRequest('The code is not correct.');
     await run('UPDATE otp_codes SET consumed_at = ? WHERE id = ?', [nowIso(), otp.id]);
 
     const resetToken = jwt.sign({ sub: String(user.id), scope: 'reset' }, config.jwtSecret, { expiresIn: '15m' });
-    res.json({ resetToken, expiresInSeconds: otpSecondsLeft(otp.expires_at) });
+    res.json({ resetToken });
   }),
 );
 

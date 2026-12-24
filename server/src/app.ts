@@ -23,7 +23,6 @@ import { locationsRouter } from './routes/locations.js';
 import { migrate } from './db.js';
 import { ingestKnowledge } from './rag/knowledge.js';
 import { syncLocations } from './services/locations.js';
-import { deliveryStatus } from './services/otpDelivery.js';
 
 export function createApp() {
   const app = express();
@@ -45,7 +44,8 @@ export function createApp() {
     res.json({
       mapsApiKey: config.googleMapsApiKey,
       mapsEnabled: Boolean(config.googleMapsApiKey),
-      otpDelivery: deliveryStatus(),
+      googleClientId: config.googleClientId,
+      googleEnabled: Boolean(config.googleClientId),
     });
   });
 
